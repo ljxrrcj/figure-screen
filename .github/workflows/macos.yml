@@ -17,6 +17,8 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           ./install.sh
+      - name: Run offline demo
+        run: .venv/bin/python quickstart.py --no-open
       - name: CPU regression tests
         run: |
           for gb in 8 16; do

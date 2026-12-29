@@ -1,6 +1,6 @@
 # figure-screen
 
-[中文安装和使用指南](README.zh-CN.md) · Apple Silicon / CPU / CUDA
+[中文快速体验与使用指南](README.zh-CN.md) · Apple Silicon / CPU / CUDA
 
 Screen a research field for figures reused across papers, from the journals' original figure files, on a CPU, Apple Silicon Mac or CUDA workstation.
 This is the code behind the method in [METHODS.md](METHODS.md) (also at https://science.caseyhandmer.com/image_reuse_howto.md),

@@ -2,7 +2,7 @@
 
 本工具筛查 PDF 内和论文之间可能重复的图片、镜像、局部复制及曲线。命中后请核对图注、实验方法和原始材料。共用对照组、局部放大等情况也可能命中。
 
-## 安装与自检
+## 快速体验
 
 推荐使用 macOS 14 或更新版本、原生 arm64 Python 3.12 和 Git。终端执行以下命令。已下载源码时直接进入项目目录。
 
@@ -10,11 +10,24 @@
 git clone https://github.com/ljxrrcj/figure-screen.git
 cd figure-screen
 PYTHON=python3.12 ./install.sh
-source .venv/bin/activate
-python -m unittest discover -s tests -v
+.venv/bin/python quickstart.py
 ```
 
-如果系统只有 `python3`，确认版本后直接运行 `./install.sh`。每次新开终端，回到仓库目录并执行 `source .venv/bin/activate`。安装脚本打印匹配设备、特征提取设备和内存档位。若提示架构不符，退出 Rosetta 终端并使用原生 arm64 Python。
+已安装时在仓库内运行 `git pull --ff-only`，再运行最后一行即可。示例在本地生成一页 PDF，用同一张合成图模拟 A、B 两个区域。看到 `dup` 即表示找到了重复图。macOS 会自动打开首组候选对照图。下图为 CPU 实测结果，匹配点数量可能因设备和版本而异。
+
+![示例中 A 和 B 两个区域的重复图](docs/quickstart.png)
+
+也可以输入自己的 PDF。键入命令和末尾空格后，把 PDF 拖入终端即可填入路径。
+
+```bash
+.venv/bin/python quickstart.py "/path/to/paper.pdf"
+```
+
+每次运行在项目下的 `data/quickstart/` 新建单独目录，终端会打印完整路径。查看 `result.json` 获取所有候选。有命中时会生成 `review.png`。添加 `--no-open` 可关闭自动预览。此命令仅检查单篇 PDF 内的图片，曲线和跨论文查询见下文。
+
+## 安装说明与自检
+
+运行 `.venv/bin/python -m unittest discover -s tests -v` 可执行全套测试。如果系统只有 `python3`，确认版本后直接运行 `./install.sh`。每次新开终端，回到仓库目录并执行 `source .venv/bin/activate`。安装脚本打印匹配设备、特征提取设备和内存档位。若提示架构不符，退出 Rosetta 终端并使用原生 arm64 Python。
 
 ## 先筛查本地 PDF
 
