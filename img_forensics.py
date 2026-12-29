@@ -1,7 +1,7 @@
 """Image duplication forensics with no model calls: copy-move and reuse detection over the figures of a PDF (sin #6).
 Works on what a reader sees, not on how the PDF is built: every raster region on a page (merged when regions are stacked or nested,
 so an overlaid copy cannot be found by its object structure) is rendered at 200 dpi in grey. SIFT keypoints and descriptors come from
-kornia on the GPU, for each region and for its mirror image. All descriptors of a paper are matched at once on the GPU (Lowe ratio
+Kornia, for each region and for its mirror image. All descriptors of a paper are matched in tiles (Lowe ratio
 test over the two nearest keypoints that are not the keypoint's own neighbourhood); each (region, region, mirrored?) group of matches
 is verified with RANSAC on a similarity transform. A detection is a group with enough inliers spread over enough area:
   dup     the same content in two regions (scaled or cropped allowed)
@@ -17,8 +17,7 @@ import sys, json, time, pathlib, collections
 import numpy as np, pymupdf, cv2, torch, kornia
 cv2.setNumThreads(1)
 sys.path.insert(0, str(pathlib.Path(__file__).parent)); from common import DATA as FR
-DEV = 'cuda'
-assert torch.cuda.is_available(), 'GPU not available: stop rather than run on the CPU'
+from matching import DEV, FEATURE_DEVICE, lowe, panel_matches
 DPI = 200; MINPT = 60; MAXSIDE = 1600
 RATIO = 0.8          # Lowe ratio
 MIN_INL = 15         # RANSAC inliers for a detection
@@ -27,7 +26,7 @@ SELF_GAP = 40        # px: a clone must move content at least this far
 PANEL_NCC = 0.95     # whole-panel match (aspect-free, 48x48 grey): catches a copy squeezed into another frame, which SIFT loses
 _SIFT = {}
 def sift(n):
-    if n not in _SIFT: _SIFT[n] = kornia.feature.SIFTFeature(num_features=n, upright=False, rootsift=True, device=torch.device(DEV))
+    if n not in _SIFT: _SIFT[n] = kornia.feature.SIFTFeature(num_features=n, upright=False, rootsift=True, device=torch.device(FEATURE_DEVICE))
     return _SIFT[n]
 
 def regions(doc):
@@ -53,7 +52,7 @@ def render(doc, pn, r):
 
 @torch.no_grad()
 def feats(img):
-    t = torch.from_numpy(img).to(DEV, torch.float32)[None, None] / 255
+    t = torch.from_numpy(img).to(FEATURE_DEVICE, torch.float32)[None, None] / 255
     n = int(min(6000, max(1500, 2500 * img.size / 1e6)) // 500 * 500)      # keypoints scale with area: a small clone in a big figure
     laf, resp, desc = sift(n)(t)
     xy = kornia.feature.get_laf_center(laf)[0]; sc = kornia.feature.get_laf_scale(laf)[0, :, 0, 0]
@@ -72,7 +71,7 @@ def textured(img, xy, sc):
     keep = []
     for (x, y), s in zip(xy.tolist(), sc.tolist()):
         h = max(8, int(s * 2)); keep.append(photo_like(img[max(0, int(y) - h):int(y) + h, max(0, int(x) - h):int(x) + h]))
-    return torch.tensor(keep, device=DEV, dtype=torch.bool)
+    return torch.as_tensor(np.asarray(keep, dtype=bool), device=FEATURE_DEVICE)
 
 def analyse(pdf):
     doc = pymupdf.open(pdf); R = regions(doc)
@@ -92,16 +91,8 @@ def analyse(pdf):
     K = torch.cat(K); D = torch.nn.functional.normalize(torch.cat(D), dim=1)
     if len(D) < 3: return out                                         # nothing to match against
     src = (K[:, 1] == 0).nonzero()[:, 0]          # query with unmirrored keypoints, against everything
-    pairs = []
-    for c in torch.split(src, 4096):
-        dist = torch.cdist(D[c], D)                                   # (n, N)
-        same_reg = K[c, 0:1] == K[None, :, 0]
-        near = same_reg & ((K[c, 2:3] - K[None, :, 2]) ** 2 + (K[c, 3:4] - K[None, :, 3]) ** 2 < SELF_GAP ** 2)
-        dist[near] = 9                                                # own neighbourhood (and own mirror spot) excluded
-        v, j = dist.topk(2, largest=False)
-        good = v[:, 0] < RATIO * v[:, 1]
-        pairs.append(torch.stack([c[good], j[good, 0]], 1))
-    P = torch.cat(pairs).cpu().numpy(); Kc = K.cpu().numpy()
+    P = lowe(D, K[:, [0, 2, 3]], src, SELF_GAP, RATIO)
+    Kc = K.cpu().numpy()
     groups = collections.defaultdict(list)
     for a, b in P:
         # coordinates are each region's own, unflipped: a mirror relation is symmetric, so pairs are put in region order
@@ -166,16 +157,16 @@ def panel_pass(imgs, R, out):
                 g -= g.mean(); g /= np.linalg.norm(g) + 1e-6
                 rows.append((k, m, y, x, h, w)); V.append(g)
     if len(V) < 2: return
-    V = torch.tensor(np.array(V), device=DEV); S = V @ V.T
+    V = torch.from_numpy(np.stack(V))
     have = {(d['a']['page'], tuple(d['a']['rect']), d['b']['page'], tuple(d['b']['rect'])) for d in out['detections']}
-    for i, j in (S > PANEL_NCC).nonzero().tolist():
+    for i, j, score in panel_matches(V, PANEL_NCC):
         (ki, mi, *bi), (kj, mj, *bj) = rows[i], rows[j]
         if mi or i >= j or (ki == kj and overlap(bi, bj)): continue          # query unmirrored; a panel and its parent figure overlap
         pa, ra_ = R[ki]; pb, rb_ = R[kj]
         key = (pa + 1, tuple(round(v) for v in ra_), pb + 1, tuple(round(v) for v in rb_))
         if key in have or key[2:] + key[:2] in have: continue
         have.add(key)
-        out['detections'].append(dict(kind='mirror' if mj else 'dup', how='panel', ncc=round(float(S[i, j]), 3), inliers=0,
+        out['detections'].append(dict(kind='mirror' if mj else 'dup', how='panel', ncc=round(score, 3), inliers=0,
                                       a=dict(page=pa + 1, rect=list(key[1]), box=pbox(bi, ra_)), b=dict(page=pb + 1, rect=list(key[3]), box=pbox(bj, rb_))))
 
 def overlap(a, b):

@@ -1,0 +1,33 @@
+name: Apple Silicon
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+          cache: pip
+      - name: Install on Apple Silicon
+        run: |
+          test "$(uname -m)" = arm64
+          ./install.sh
+      - name: CPU regression tests
+        run: |
+          for gb in 8 16; do
+            SA_DEVICE=cpu SA_MEMORY_GB=$gb .venv/bin/python -m unittest discover -s tests -v
+          done
+      - name: Check Metal availability and run MPS tests when available
+        run: |
+          if .venv/bin/python -c 'import torch, sys; sys.exit(int(not torch.backends.mps.is_available()))'; then
+            SA_DEVICE=mps .venv/bin/python -m unittest discover -s tests -v
+            echo "MPS tests passed" >> "$GITHUB_STEP_SUMMARY"
+          else
+            .venv/bin/python -c 'import matching; assert matching.DEV == "cpu"'
+            echo "Runner has no MPS device. Verified CPU fallback only." >> "$GITHUB_STEP_SUMMARY"
+          fi

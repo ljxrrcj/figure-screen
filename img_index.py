@@ -1,14 +1,14 @@
-"""Cross-paper figure reuse: one GPU descriptor index over every figure of every paper we hold, queried all against all.
+"""Cross-paper figure reuse: one descriptor index over every figure of every paper we hold, queried all against all.
 Per-paper tools (img_forensics.py, plot_forensics.py) only see repeats inside one PDF; most image fraud recycles a micrograph, blot
 or spectrum from the authors' earlier papers. Two channels, kept apart:
   photo   photo-like keypoints from img_forensics.py, mirrored copies too
   plot    curve-ink keypoints from plot_forensics.py (text, axes and markers removed)
-Matching: each unmirrored descriptor against all descriptors of other papers in its channel (cosine on RootSIFT, fp16 on the GPU).
+Matching: each unmirrored descriptor against all descriptors of other papers in its channel (cosine on RootSIFT, fp16 storage).
 The usual ratio test fails across a corpus (content reused in three papers has two true nearest neighbours), so a match is kept when
 it is clearly closer than the crowd: distance < CROWD x the distance to the 16th nearest neighbour from other papers. Boilerplate
 (publisher logos, licence badges, journal banners) is close to many papers at once and fails that test. Each (region, region, mirror)
 group is then verified with RANSAC as in the per-paper tools.
-Above BRUTE_MAX descriptors per channel the search runs inside IVF cells (spherical k-means on the GPU) with the same crowd test and
+Above BRUTE_MAX descriptors per channel the search runs inside IVF cells (spherical k-means) with the same crowd test and
 verification.
 Usage: img_index.py build <name> [--invert] [--k N] [--shard i/n] <pdf_dir> [...]    descriptors (N keypoints per region, default PER_REGION) to $SA_DATA/imgindex/<name>/<pdf stem>.pt
        img_index.py query <name> [--invert-only]                          writes $SA_DATA/imgindex/<name>/matches.json
@@ -20,6 +20,8 @@ import numpy as np, pymupdf, cv2, torch
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import img_forensics as IF, plot_forensics as PF
 from img_forensics import DEV, FR
+import matching
+import tempfile
 IX = FR / 'imgindex'
 PER_REGION = 4000      # strongest keypoints kept per region and channel
 CROWD = 0.7
@@ -66,62 +68,107 @@ BRUTE_MAX = 6_000_000   # descriptors per channel searched all against all; abov
 NCELL = 4096
 NPROBE = 2              # cells each descriptor is stored in (searched from the nearest)
 
-def crowd(D, P, Q):
-    """Pairs (n, 2) of local indices: unmirrored descriptor (Q) -> descriptor of another paper clearly closer than the crowd."""
+def crowd(D, P, Q, subset=None):
+    """Q and returned indices are local to subset. Gather only the current tile."""
     out = []
-    for c in torch.split(Q.nonzero()[:, 0], max(32, min(384, int(1.5e9 / len(D))))):
-        s = D[c] @ D.T                                               # cosine similarity
-        s[P[c, None] == P[None, :]] = -2
-        v, j = s.topk(min(KNN + 1, len(D)), dim=1); v = v.float()
-        d = torch.sqrt((2 - 2 * v).clamp(min=0))
-        ok = d[:, :4] < CROWD * d[:, -1:]
-        qi, kk = ok.nonzero(as_tuple=True)
+    src = Q.nonzero()[:, 0]
+    if not len(src):
+        return torch.empty(0, 2, dtype=torch.long, device=P.device)
+    for c in src.split(matching.ROWS):
+        query_ids = c if subset is None else subset[c]
+        x, papers = D[query_ids].to(DEV), P[query_ids].to(DEV)
+        best = None
+        for start in range(0, len(Q), matching.COLS):
+            tile = slice(start, start + matching.COLS)
+            ids = tile if subset is None else subset[tile]
+            scores = x @ D[ids].to(DEV).T
+            scores.masked_fill_(papers[:, None] == P[ids].to(DEV), -2)
+            best = matching.merge(best, scores, start, KNN + 1, True)
+            del scores
+        v, j = (t.to(P.device) for t in best)
+        d = torch.sqrt((2 - 2 * v.float()).clamp(min=0))
+        qi, kk = (d[:, :4] < CROWD * d[:, -1:]).nonzero(as_tuple=True)
         out.append(torch.stack([c[qi], j[qi, kk]], 1))
-    return torch.cat(out) if out else torch.zeros(0, 2, dtype=torch.long, device=DEV)
+    return torch.cat(out)
+
 
 def ivf(D, sub, iters=15, seed=0):
     """The NPROBE nearest of NCELL spherical k-means centroids (trained on a 1M sample) for each descriptor, (N, NPROBE). A descriptor
     is stored in all of them and searched from its nearest, so a copy whose descriptors moved a little across a cell boundary is still
     found; the crowd within a cell is a subset of the true crowd, so the test only gets looser (RANSAC decides)."""
-    g = torch.Generator(device=DEV).manual_seed(seed)
-    X = D[sub[torch.randperm(len(sub), device=DEV, generator=g)[:1_000_000]]].float(); Cn = X[:NCELL].clone()
+    g = torch.Generator(device=D.device).manual_seed(seed)
+    X = D[sub[torch.randperm(len(sub), device=D.device, generator=g)[:1_000_000]]].float(); Cn = X[:NCELL].clone()
+    batch = matching.ROWS * 4
     for _ in range(iters):
-        a = torch.cat([(x @ Cn.T).argmax(1) for x in X.split(65536)])
+        centers = Cn.to(DEV)
+        a = torch.cat([(x.to(DEV) @ centers.T).argmax(1).to(D.device) for x in X.split(batch)])
         Cn = torch.nn.functional.normalize(torch.zeros_like(Cn).index_add_(0, a, X) + 1e-6 * Cn, dim=1)
-    Cn = Cn.half()
-    return torch.cat([(D[x] @ Cn.T).topk(NPROBE, dim=1).indices for x in sub.split(262144)])
+    Cn = Cn.half().to(DEV)
+    return torch.cat([(D[x].to(DEV) @ Cn.T).topk(NPROBE, dim=1).indices.to(D.device) for x in sub.split(batch)])
+
+def load_index(files):
+    """Read one paper at a time. Map large non-CUDA descriptor stores to scratch disk."""
+    n = sum(len(torch.load(f, map_location='cpu', mmap=True, weights_only=True)['D']) for f in files)
+    store = 'cuda' if DEV == 'cuda' else 'cpu'
+    if store == 'cpu' and n * 256 > matching.GB * 2**26:
+        with tempfile.TemporaryFile() as tmp:
+            D = torch.from_numpy(np.memmap(tmp, mode='w+', dtype=np.float16, shape=(n, 128)))
+    else:
+        D = torch.empty((n, 128), dtype=torch.half, device=store)
+    K = torch.empty((n, 4), device=store)
+    P = torch.empty(n, dtype=torch.int32, device=store)
+    C = torch.empty(n, dtype=torch.int8, device=store)
+    papers = []
+    pos = 0
+    for i, f in enumerate(files):
+        r = torch.load(f, map_location='cpu', mmap=True, weights_only=True)
+        papers.append(dict(stem=f.stem, pdf=r['pdf'], regions=r['regions']))
+        channels = torch.tensor([reg['ch'] == 'plot' for reg in r['regions']], dtype=torch.int8)
+        for block, keys in zip(r['D'].split(matching.COLS), r['K'].split(matching.COLS)):
+            rows = slice(pos, pos + len(block))
+            D[rows] = torch.nn.functional.normalize(block.to(store).float(), dim=1)
+            K[rows] = keys
+            P[rows] = i
+            C[rows] = channels[keys[:, 0].long()]
+            pos += len(block)
+    return papers, K, D, P, C
+
 
 @torch.no_grad()
 def query(name, invert_only=False):
     """invert_only: keep only matches in which one side is a contrast-inverted copy (for an index built with --invert, whose plain
     matches were already reported by the earlier run)."""
-    od = IX / name; papers = []; Ks, Ds, P, C = [], [], [], []
-    for i, f in enumerate(sorted(od.glob('*.pt'))):
-        r = torch.load(f); papers.append(dict(stem=f.stem, pdf=r['pdf'], regions=r['regions']))
-        if not len(r['D']): continue
-        ch = torch.tensor([r['regions'][int(k)]['ch'] == 'plot' for k in r['K'][:, 0]], dtype=torch.int8)
-        Ks.append(r['K']); Ds.append(r['D']); P.append(torch.full((len(r['K']),), i, dtype=torch.int32)); C.append(ch)
-    K = torch.cat(Ks).to(DEV); Dc = torch.cat(Ds); del Ds
-    D = torch.empty(Dc.shape, dtype=torch.half, device=DEV)          # normalised in chunks: a float copy of 45M rows does not fit
-    for i in range(0, len(Dc), 1 << 22): D[i:i + (1 << 22)] = torch.nn.functional.normalize(Dc[i:i + (1 << 22)].to(DEV).float(), dim=1).half()
-    del Dc
-    P = torch.cat(P).to(DEV); C = torch.cat(C).to(DEV); N = len(D); t0 = time.time()
+    od = IX / name
+    files = sorted(od.glob('*.pt'))
+    if not files:
+        raise ValueError(f'No index files in {od}; run build first')
+    papers, K, D, P, C = load_index(files)
+    N = len(D)
+    t0 = time.time()
     print(len(papers), 'papers', N, 'descriptors', flush=True)
     keep = []
     for ch in (0, 1):                                                # channels never match each other: search each on its own
         sub = (C == ch).nonzero()[:, 0]
         if not len(sub): continue
-        if len(sub) <= BRUTE_MAX: keep.append(sub[crowd(D[sub], P[sub], K[sub, 1] == 0)])
+        if len(sub) <= BRUTE_MAX: keep.append(sub[crowd(D, P, K[sub, 1] == 0, sub)])
         else:                                                        # IVF: each descriptor searched only inside its own cell
-            top = ivf(D, sub); flat = top.reshape(-1); own = torch.arange(len(flat), device=DEV) % NPROBE == 0
-            order = flat.argsort(); b = torch.searchsorted(flat[order], torch.arange(NCELL + 1, device=DEV))
+            top = ivf(D, sub); flat = top.reshape(-1); own = torch.arange(len(flat), device=D.device) % NPROBE == 0
+            order = flat.argsort(); b = torch.searchsorted(flat[order], torch.arange(NCELL + 1, device=D.device))
             for c in range(NCELL):
                 o = order[b[c]:b[c + 1]]; idx = sub[o // NPROBE]
-                if len(idx) > KNN: keep.append(idx[crowd(D[idx], P[idx], (K[idx, 1] == 0) & own[o])])
+                if len(idx) > KNN: keep.append(idx[crowd(D, P, (K[idx, 1] == 0) & own[o], idx)])
             print('channel', ch, len(sub), 'descriptors in', NCELL, 'cells', round(time.time() - t0), 's', flush=True)
-    M = torch.cat(keep).cpu().numpy(); Kc = K.cpu().numpy(); Pc = P.cpu().numpy()
+    del D
+    M = torch.cat(keep).cpu().numpy() if keep else np.empty((0, 2), dtype=np.int64)
+    Kc = K.cpu().numpy(); Pc = P.cpu().numpy()
     import hashlib
-    md5 = [hashlib.md5(open(p['pdf'], 'rb').read()).hexdigest() for p in papers]       # one paper stored twice is not reuse
+    md5 = []
+    for paper in papers:
+        with open(paper['pdf'], 'rb') as source:
+            digest = hashlib.md5()
+            for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                digest.update(chunk)
+            md5.append(digest.hexdigest())
     # figure-only PDFs from ad_lab.pack put every figure at a size-determined spot, so the same figure file in two papers lands in the
     # same box, and a short first figure sits where a masthead would: the publisher-layout tests would drop real reuse
     packed = ['/ad_lab/' in p['pdf'] for p in papers]
@@ -166,7 +213,8 @@ def query(name, invert_only=False):
     for d in out: d['fan'] = max(len(fan[d['ra']]), len(fan[d['rb']])); del d['ra'], d['rb']
     out = [d for d in out if d['fan'] <= FAN_MAX]
     out.sort(key=lambda d: -d['inliers'])
-    json.dump(dict(papers=len(papers), descriptors=N, secs=round(time.time() - t0), matches=out), open(od / 'matches.json', 'w'), indent=1)
+    with (od / 'matches.json').open('w') as output:
+        json.dump(dict(papers=len(papers), descriptors=N, secs=round(time.time() - t0), matches=out), output, indent=1)
     print(len(out), 'verified cross-paper matches', round(time.time() - t0), 's')
 
 def works():

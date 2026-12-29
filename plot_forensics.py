@@ -5,7 +5,7 @@ measurement, however the axes were relabelled, rescaled or offset. Works on what
   curve ink      rendered at 200 dpi in grey; the PDF's own text is painted out, then straight runs (axes, frames, gridlines, ticks)
                  are removed by morphological opening and small isolated components (glyphs baked into rasters, markers) are dropped;
                  photo-like panels are blanked (img_forensics.py looks at those)
-  matching       SIFT on the curve ink on the GPU, all pairs within the paper, Lowe ratio test, RANSAC on a full affine (x and y
+  matching       SIFT on the curve ink, all pairs within the paper, Lowe ratio test, RANSAC on a full affine (x and y
                  scale independently: a re-plotted curve keeps its shape, not its aspect)
 A detection needs MIN_INL inliers spread over MIN_XSPREAD px along the curve on both sides. Kinds: 'plot_dup' (two boxes) and
 'plot_clone' (one box, content moved at least SELF_GAP: a stacked pattern copied with an offset).
@@ -19,7 +19,7 @@ import sys, json, time, pathlib, collections
 import numpy as np, pymupdf, cv2, torch, kornia
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import img_forensics as IF
-from img_forensics import DEV, DPI, MAXSIDE, FR
+from img_forensics import FEATURE_DEVICE, DPI, MAXSIDE, FR
 cv2.setNumThreads(1)
 MINPT = 60
 INK = 200            # grey level below which a pixel is ink (pale colours are lost; most plotted lines are darker)
@@ -91,12 +91,12 @@ def glyphs(glyph, P):
 
 @torch.no_grad()
 def feats(img):
-    t = torch.from_numpy(img).to(DEV, torch.float32)[None, None] / 255
+    t = torch.from_numpy(img).to(FEATURE_DEVICE, torch.float32)[None, None] / 255
     n = int(min(6000, max(1500, 2500 * img.size / 1e6)) // 500 * 500)
     laf, resp, desc = IF.sift(n)(t)
     xy = kornia.feature.get_laf_center(laf)[0]
     ok = resp[0] > 0
-    on = torch.from_numpy(cv2.dilate((img < 200).astype(np.uint8), np.ones((9, 9), np.uint8))).to(DEV).bool()      # on or beside a curve
+    on = torch.from_numpy(cv2.dilate((img < 200).astype(np.uint8), np.ones((9, 9), np.uint8))).to(FEATURE_DEVICE).bool()      # on or beside a curve
     xi = xy[:, 0].long().clamp(0, img.shape[1] - 1); yi = xy[:, 1].long().clamp(0, img.shape[0] - 1)
     ok &= on[yi, xi]
     return xy[ok], desc[0][ok]
@@ -111,14 +111,9 @@ def analyse(pdf, keep_imgs=False):
         if len(de): K.append(torch.cat([torch.full_like(xy[:, :1], k), xy], 1)); D.append(de)
     out = dict(pdf=pdf.name, n_figures=len(R), pages=doc.page_count, detections=[])
     if not D: return (out, imgs, R) if keep_imgs else out
-    K = torch.cat(K); D = torch.nn.functional.normalize(torch.cat(D), dim=1); pairs = []
-    for c in torch.split(torch.arange(len(D), device=DEV), 4096):
-        dist = torch.cdist(D[c], D)
-        near = (K[c, 0:1] == K[None, :, 0]) & ((K[c, 1:2] - K[None, :, 1]) ** 2 + (K[c, 2:3] - K[None, :, 2]) ** 2 < SELF_GAP ** 2)
-        dist[near] = 9
-        v, j = dist.topk(2, largest=False); good = v[:, 0] < IF.RATIO * v[:, 1]
-        pairs.append(torch.stack([c[good], j[good, 0]], 1))
-    P = torch.cat(pairs).cpu().numpy(); Kc = K.cpu().numpy(); groups = collections.defaultdict(set)
+    K = torch.cat(K); D = torch.nn.functional.normalize(torch.cat(D), dim=1)
+    P = IF.lowe(D, K, torch.arange(len(D), device=D.device), SELF_GAP, IF.RATIO)
+    Kc = K.cpu().numpy(); groups = collections.defaultdict(set)
     for a, b in P:
         ra, rb = int(Kc[a, 0]), int(Kc[b, 0])
         # one direction per relation: region order, and within one region the copy that sits higher (then further left) first
