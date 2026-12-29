@@ -100,3 +100,30 @@ class Matching(unittest.TestCase):
             report = json.loads((Path(tmp) / 'test/matches.json').read_text())
             self.assertGreater(report['descriptors'], 0)
             self.assertEqual(report['matches'], [])
+
+            other = Path(tmp) / 'second.pdf'
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                page.insert_image(pymupdf.Rect(288, 360, 369, 441), stream=png)
+                doc.save(other)
+            ix.build('test', [tmp], per_region=50)
+            ix.query('test')
+            matches = json.loads((Path(tmp) / 'test/matches.json').read_text())['matches']
+            self.assertTrue(any(hit['channel'] == 'photo' and hit['inliers'] >= 15
+                                and hit['a']['paper'] != hit['b']['paper'] for hit in matches))
+
+    def test_profile_boundaries(self):
+        # One extra candidate forces a singleton tail. The last query also
+        # crosses a row boundary and its best neighbour is in that tail.
+        n = m.COLS + 1
+        queries = m.ROWS + 1
+        torch.manual_seed(42)
+        d = torch.nn.functional.normalize(torch.rand(n, 128))
+        d[-queries:] = d[:queries].clone()
+        k = torch.zeros(n, 3)
+        k[:, 0] = torch.arange(n)
+        expected = torch.arange(n - queries, n)
+        pairs = m.lowe(d, k, torch.arange(queries), 40, .8)
+        np.testing.assert_array_equal(pairs[:, 1], expected.numpy())
+        pairs = ix.crowd(d.half(), k[:, 0].int(), k[:, 0] < queries)
+        self.assertTrue(torch.equal(pairs[:, 1], expected))
