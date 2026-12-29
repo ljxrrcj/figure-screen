@@ -23,7 +23,7 @@ PYTHON=python3.12 ./install.sh
 .venv/bin/python quickstart.py "/path/to/paper.pdf"
 ```
 
-每次运行在项目下的 `data/quickstart/` 新建单独目录，终端会打印完整路径。查看 `result.json` 获取所有候选。有命中时会生成 `review.png`。添加 `--no-open` 可关闭自动预览。此命令仅检查单篇 PDF 内的图片，曲线和跨论文查询见下文。
+每次运行在项目下的 `data/quickstart/` 新建单独目录，终端会打印完整路径。查看 `result.json` 获取所有候选。有命中时会生成 `review.png`。添加 `--no-open` 可关闭自动预览。传入单个文件时只检查单篇 PDF 内的图片。
 
 ## 安装说明与自检
 
@@ -43,7 +43,28 @@ python plot_forensics.py demo
 
 图片结果在 `data/demo/imgf/paper.json`，曲线结果在 `data/demo/plotf/paper.json`。查看 detections 中的类别、页码、区域坐标和内点数。只分析一篇可执行 `python img_forensics.py demo paper`。已有 JSON 会跳过，换文件或对比设备时请使用新的数据集名。
 
-## 跨论文检索
+## 一条命令查重整个文件夹
+
+在项目目录执行以下命令，把路径换成你的论文文件夹。也可以输入命令和空格后，从 Finder 拖入文件夹。
+
+```bash
+.venv/bin/python quickstart.py "$HOME/Downloads/论文"
+```
+
+没有现成论文时，用两篇共用一张合成图的示例论文试跑。
+
+```bash
+.venv/bin/python quickstart.py --cross-demo
+```
+
+![两篇示例论文的对照报告](docs/cross-report.png)
+
+- 将至少两篇文件名不同的 PDF 放在文件夹顶层。支持中文、空格和大写 .PDF，跳过隐藏文件和子目录。完全一样的文件、疑似页眉和同位置的模板可能被过滤。
+- 默认按原版跨论文流程检查图片和曲线，包含镜像与反色检测。按文件逐篇提取特征，大文件夹可能耗时较长。建议先用 2–5 篇。
+- Mac 自动用默认浏览器打开本地 `review.html`。按内点数从高到低展示所有候选的原始图块、文件名和页码。镜像与反色会在标题中标出。命中需要人工核实。加 `--no-open` 可只保存结果。
+- 终端打印报告路径。每次在 `data/quickstart/` 下生成独立目录，包含可单独打开的 HTML 和 `matches.json`。临时索引自动清理。报告内含论文图片，请注意保密。
+
+## 跨论文检索（手动保留索引）
 
 将至少两篇不同的 PDF 放在同一输入目录。建议从几篇论文开始。
 
