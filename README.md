@@ -1,6 +1,8 @@
 # figure-screen
 
-Screen a research field for figures reused across papers, from the journals' original figure files, on one GPU workstation.
+[中文安装和使用指南](README.zh-CN.md) · Apple Silicon / CPU / CUDA
+
+Screen a research field for figures reused across papers, from the journals' original figure files, on a CPU, Apple Silicon Mac or CUDA workstation.
 This is the code behind the method in [METHODS.md](METHODS.md) (also at https://science.caseyhandmer.com/image_reuse_howto.md),
 which covers the steps, the recall test and its limits, costs, and the results of the non-image checks on one run. The general
 method sits in section 5 of the audit playbook, https://science.caseyhandmer.com/playbook/. It finds candidate pairs and measures them. It does not decide whether a reuse is
@@ -12,8 +14,8 @@ legitimate: that needs both papers' captions and Methods, read by a person.
 |---|---|---|
 | 1 | `ad_lab.py fetch <person>` | every paper of one researcher (OpenAlex, 1995–2025, any author position) → PMCID (NCBI ID converter) → the original figure files from the PMC open-access bucket (`pmc-oa-opendata`, anonymous; supplementary files skipped) |
 | 2 | `ad_lab.py pack <person>` | one figure-only PDF per paper, one page per figure, image embedded unchanged at 1 px = 1 pt |
-| 3 | `img_index.py build lab_<person> --invert <pdf_dir>` | SIFT keypoints (kornia, GPU, RootSIFT, oriented) on photo-like texture, four copies of each region: as published, mirrored, contrast-inverted, both; plot channel kept apart |
-| 4 | `img_index.py query lab_<person>` | all-against-all cosine matching on the GPU with a crowd test (closer than 0.7 × the 16th neighbour from other papers), RANSAC affine verification, fan-out cap → `matches.json` |
+| 3 | `img_index.py build lab_<person> --invert <pdf_dir>` | SIFT keypoints (Kornia, RootSIFT, oriented) on photo-like texture, four copies of each region: as published, mirrored, contrast-inverted, both; plot channel kept apart |
+| 4 | `img_index.py query lab_<person>` | all-against-all cosine matching in tiles with a crowd test (closer than 0.7 × the 16th neighbour from other papers), RANSAC affine verification, fan-out cap → `matches.json` |
 | 1–4 | `ad_lab.py batch <person> ...` or `batch --file ids.txt` | all of the above per person, then deletes the bulky intermediates |
 | 5 | `ad_sheet.py <person>` | contact sheets (crop A \| crop B, inverted side shown as a negative) for the eye check |
 | 6 | `ad_ev.py out.png "header" match <person> <PMCID_A> <PMCID_B>` | evidence image A \| B \| registered overlay (A green, B magenta, white = same) with high-pass NCC at σ = 2 and 4 px and a shifted-alignment control; ECC fallback for smooth blot lanes |
@@ -58,7 +60,7 @@ free key). Optionally, `SA_DSN` (and `SA_SCHEMA`) point at a PostgreSQL copy of 
 tables and the Retraction Watch dataset as `retraction_watch`; then person ids are the snapshot's integer ids, and `ad_screen.py`
 also fills the retraction-notice and author-overlap columns. For `ad_screen.py`, list the person ids in `$SA_DATA/people.txt`.
 
-A GPU with 16 GB or more is assumed (CUDA via PyTorch). Feature extraction runs at about 4 s per paper.
+Set `SA_DEVICE=auto|cuda|mps|cpu` (default auto, in that preference order) and `SA_MEMORY_GB=auto|8|16`. Metal accelerates matching while Kornia SIFT runs on CPU. The original speed estimates in METHODS.md refer to CUDA.
 
 ## Limits
 

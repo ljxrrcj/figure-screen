@@ -1,0 +1,75 @@
+# 在 Apple Silicon MacBook Air 上使用 figure-screen
+
+本工具筛查 PDF 内和论文之间可能重复的图片、镜像、局部复制及曲线。命中后请核对图注、实验方法和原始材料。共用对照组、局部放大等情况也可能命中。
+
+## 安装与自检
+
+推荐使用 macOS 14 或更新版本、原生 arm64 Python 3.12 和 Git。终端执行以下命令。已下载源码时直接进入项目目录。
+
+```bash
+git clone https://github.com/ljxrrcj/figure-screen.git
+cd figure-screen
+PYTHON=python3.12 ./install.sh
+source .venv/bin/activate
+python -m unittest discover -s tests -v
+```
+
+如果系统只有 `python3`，确认版本后直接运行 `./install.sh`。每次新开终端，回到仓库目录并执行 `source .venv/bin/activate`。安装脚本打印匹配设备、特征提取设备和内存档位。若提示架构不符，退出 Rosetta 终端并使用原生 arm64 Python。
+
+## 先筛查本地 PDF
+
+以下示例使用项目内的 data 目录，无需数据库或 API 密钥。请将文件路径替换为实际路径，使用不同的文件名和小写 .pdf 扩展名。
+
+```bash
+export SA_DATA="$PWD/data"
+mkdir -p "$SA_DATA/demo/pdf"
+cp "/path/to/paper.pdf" "$SA_DATA/demo/pdf/"
+python img_forensics.py demo
+python plot_forensics.py demo
+```
+
+图片结果在 `data/demo/imgf/paper.json`，曲线结果在 `data/demo/plotf/paper.json`。查看 detections 中的类别、页码、区域坐标和内点数。只分析一篇可执行 `python img_forensics.py demo paper`。已有 JSON 会跳过，换文件或对比设备时请使用新的数据集名。
+
+## 跨论文检索
+
+将至少两篇不同的 PDF 放在同一输入目录。建议从几篇论文开始。
+
+```bash
+python img_index.py build demo --invert "$SA_DATA/demo/pdf"
+python img_index.py query demo
+python img_index.py sheet demo review.png
+```
+
+索引和结果位于 `data/imgindex/demo/`。首步生成每篇论文的 .pt 文件，也会跳过已有索引。只加载自己生成的可信索引。第二步输出 matches.json。第三步在有匹配时生成对照图，生成时需要原 PDF 仍在原路径。去掉 `--invert` 可减少计算和存储，但会失去反色检测。切换该选项时请另取索引名。
+
+## 设备与内存
+
+默认 `SA_DEVICE=auto` 依次选择 CUDA、MPS、CPU。显式指定不可用设备时会报错。以下命令任选一种，在运行检测前执行。
+
+```bash
+export SA_DEVICE=mps
+# export SA_DEVICE=cpu
+# export SA_DEVICE=cuda
+```
+
+Apple Silicon 使用 MPS 加速距离、相似度和聚类中的矩阵计算。Kornia SIFT 由 CPU 执行，避免 Metal 算子兼容性问题。只运行 build 时不会使用 MPS 匹配。CUDA 仍在 GPU 上提取特征和匹配，安装时请按 [PyTorch 官网](https://pytorch.org/get-started/locally/)为当前驱动选择对应的 PyTorch 包。
+
+| SA_MEMORY_GB | 每块查询数上限 | 每块候选数上限 | 单个满块 float32 分数矩阵 |
+|---|---:|---:|---:|
+| 8 | 256 | 8192 | 8 MiB |
+| 16 | 512 | 16384 | 32 MiB |
+
+默认 auto 按物理内存选择档位，低于 16 GiB 或读不到容量时使用 8 档。可以执行 `export SA_MEMORY_GB=8` 强制小块。表中数字不包含掩码、临时张量、图像和索引。CPU/MPS 的归一化描述符超过 512 MiB（8 档）或 1 GiB（16 档）时使用临时磁盘映射，每百万个描述符约需 244 MiB 临时空间。请确保系统临时目录有足够空间，可用 TMPDIR 指向空间充裕的本地目录。
+
+分块限制匹配临时内存。超大 PDF、索引元数据和大量候选仍可能耗尽内存。8 GB 机器建议串行运行，退出其他高内存应用。内存仍紧张时可缩小论文集合，但独立查询不同集合会漏掉集合之间的匹配。
+
+## 算法与验证范围
+
+保留 200 dpi 渲染、最长边 1600 像素、RootSIFT、邻域排除、Lowe 比率、跨论文近邻检验、IVF 启用阈值和 RANSAC。按块合并全局最近邻，未在每块内单独判定命中。浮点误差、等距近邻排序和不同后端的聚类初始化可能影响临界结果。
+
+[macOS 工作流](https://github.com/ljxrrcj/figure-screen/actions/workflows/macos.yml)检查 arm64、安装脚本及两种内存档位。虚拟机没有 Metal 设备时只验证 CPU 回退。可在有 GPU 的实体 Mac 上执行以下测试，确认 MPS 可用并运行相同用例。
+
+```bash
+SA_DEVICE=mps SA_MEMORY_GB=8 python -m unittest discover -s tests -v
+SA_DEVICE=mps SA_MEMORY_GB=16 python -m unittest discover -s tests -v
+```
